@@ -163,6 +163,8 @@ export type Messages = {
     sourceHint: string;
     lastReported: (value: string) => string;
     possiblyStale: string;
+    creditBalance: string;
+    unlimitedCredits: string;
     spendControlReached: string;
     rateLimitReached: (type: string) => string;
     unavailable: string;
@@ -386,6 +388,8 @@ export const messages: Record<Locale, Messages> = {
       sourceHint: "来自 Codex 本地日志",
       lastReported: (value) => `Codex 日志最后报告于 ${value}`,
       possiblyStale: "可能不是最新状态",
+      creditBalance: "剩余点数",
+      unlimitedCredits: "不限量",
       spendControlReached: "已触发支出控制",
       rateLimitReached: (type) => `已触发使用限制：${type}`,
       unavailable: "未读取到额度数据",
@@ -618,6 +622,8 @@ export const messages: Record<Locale, Messages> = {
       sourceHint: "From Codex local logs",
       lastReported: (value) => `Last reported by Codex logs at ${value}`,
       possiblyStale: "may not be current",
+      creditBalance: "Credit balance",
+      unlimitedCredits: "Unlimited",
       spendControlReached: "Spend control reached",
       rateLimitReached: (type) => `Usage limit reached: ${type}`,
       unavailable: "No quota data found",

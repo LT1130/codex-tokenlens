@@ -97,7 +97,7 @@ describe("API equivalent cost", () => {
     }));
 
     expect(sol?.calls?.[0].tier).toBe("long");
-    expect(sol?.total).toBeCloseTo(1.6 + 0.08 + 0.03);
+    expect(sol?.total).toBeCloseTo(2 + 0.1 + 0.045);
     expect(luna?.total).toBeCloseTo(0.0018 + 0.00002 + 0.0012);
     expect(codex?.total).toBeCloseTo(1.575 + 0.0175 + 0.14);
   });
@@ -127,6 +127,7 @@ describe("API equivalent cost", () => {
   });
 
   it.each([
+    { model: "gpt-6.3-astra", shortTotal: 0.576, longTotal: 3.52 },
     { model: "gpt-6.2-astra", shortTotal: 0.576, longTotal: 3.52 },
     { model: "gpt-6.2-sol", shortTotal: 0.144, longTotal: 0.88 },
     { model: "gpt-6.1-sol", shortTotal: 0.144, longTotal: 0.88 },
@@ -158,7 +159,7 @@ describe("API equivalent cost", () => {
   });
 
   it("prices the gpt-5.6 alias as Sol without guessing unknown family variants", () => {
-    expect(estimateTaskApiCost(task({ model: "gpt-5.6", input: 1_000_000, cache: 0, output: 0 }))?.total).toBeCloseTo(4);
+    expect(estimateTaskApiCost(task({ model: "gpt-5.6", input: 1_000_000, cache: 0, output: 0 }))?.total).toBeCloseTo(5);
     expect(estimateTaskApiCost(task({ model: "gpt-5.6-future", input: 1_000_000, cache: 0, output: 0 }))).toBeUndefined();
   });
 
@@ -190,6 +191,7 @@ describe("API equivalent cost", () => {
   });
 
   it.each([
+    { model: "gpt-6.3-astra", shortTotal: 1.424, longTotal: 2.844016 },
     { model: "gpt-6-astra", shortTotal: 1.83, longTotal: 3.65502 },
     { model: "gpt-6-sol", shortTotal: 0.366, longTotal: 0.731004 },
     { model: "gpt-6-luna", shortTotal: 0.0183, longTotal: 0.0365502 }
@@ -269,6 +271,32 @@ describe("API equivalent cost", () => {
     catalog.models["gpt-5.5"].short = { input: 10, cachedInput: 2, output: 40 };
     const cost = estimateTaskApiCost(task(), catalog);
     expect(cost?.total).toBeCloseTo(1 + 1.8 + 0.4);
+  });
+
+  it("reports the missing call model when a task switches models", () => {
+    const estimate = estimateApiCost([task({
+      model: "gpt-6.3-astra",
+      usageSegments: [
+        { model: "gpt-6.3-astra", input: 500_000, cache: 450_000, output: 5_000, reasoning: 1_000 },
+        { model: "unknown-variant", input: 500_000, cache: 450_000, output: 5_000, reasoning: 1_000 }
+      ]
+    })]);
+    expect(estimate.unpricedModels).toEqual(["unknown-variant"]);
+    expect(estimate.unpricedTaskCount).toBe(1);
+  });
+
+  it("updates only untouched legacy Sol rates when adding GPT-6.3 Astra", () => {
+    const saved = clonePricingCatalog();
+    saved.version = "2026-11-23-custom";
+    delete saved.models["gpt-6.3-astra"];
+    const sol = saved.models["gpt-5.6-sol"];
+    sol.short = { input: 4, cachedInput: 0.4, output: 20 };
+    sol.long = { input: 8, cachedInput: 0.8, output: 30 };
+    const merged = mergePricingCatalog(saved);
+    expect(merged.models["gpt-6.3-astra"]).toBeDefined();
+    expect(merged.models["gpt-5.6-sol"].short.input).toBe(5);
+    sol.long.output = 31;
+    expect(mergePricingCatalog(saved).models["gpt-5.6-sol"]).toEqual(sol);
   });
 
   it("round-trips a validated pricing catalog through local storage", () => {

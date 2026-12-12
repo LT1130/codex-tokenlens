@@ -9,6 +9,8 @@ test("dashboard, call details, and pricing settings remain usable", async ({ pag
   await expect(page.getByRole("heading", { name: "其他 Codex 使用限额" })).toHaveCount(0);
   await expect(page.getByText("5 小时使用额度")).toBeVisible();
   await expect(page.getByText("1 周使用额度")).toHaveCount(2);
+  await expect(page.getByText("剩余点数")).toHaveCount(1);
+  await expect(page.getByText("125.50", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "最近 7 天" }).click();
   await page.getByRole("button", { name: "最近 30 天" }).click();
 
@@ -25,6 +27,8 @@ test("dashboard, call details, and pricing settings remain usable", async ({ pag
   await expect(pricingDialog).toBeVisible();
   await expect(page.getByRole("button", { name: "查看官网价格" })).toBeVisible();
   for (const [model, rates] of [
+    ["gpt-6.3-astra", ["8", "0.4", "40", "272000", "16", "0.8", "60"]],
+    ["gpt-5.6-sol", ["5", "0.5", "30", "272000", "10", "1", "45"]],
     ["gpt-6-sol", ["2", "0.2", "10", "272000", "4", "0.4", "15"]],
     ["gpt-6-luna", ["0.1", "0.01", "0.5", "272000", "0.2", "0.02", "0.75"]]
   ] as const) {
@@ -35,6 +39,9 @@ test("dashboard, call details, and pricing settings remain usable", async ({ pag
     }
   }
   await page.getByRole("button", { name: "关闭价格设置" }).click();
+  await page.getByLabel("Language").click();
+  await page.getByRole("option", { name: "English" }).click();
+  await expect(page.getByText("Credit balance")).toBeVisible();
 });
 
 test("understanding guide and locale switch render correctly", async ({ page }) => {

@@ -150,7 +150,7 @@ export const guideContent: Record<Locale, GuideContent> = {
         title: "TokenLens能告诉你什么，不能告诉你什么？",
         summary: "TokenLens解释本地日志里记录到的用量，不会把推断伪装成官方账单或完整模型请求。",
         bullets: [
-          "任务明细展示一次用户消息触发的本轮工作；调用明细展示日志中可确认的逐次模型用量。",
+          "同一轮中途补充要求会保留原任务标题。如果切换模型，可展开任务查看每次调用记录的模型和用量。",
           "可以计算输入、缓存、输出、推理、短/长上下文档位和Standard API等价成本。",
           "旧日志缺少逐次快照时只能展示任务汇总，不能可靠拆分调用次数。",
           "无法仅凭日志完整还原每次请求的所有隐藏上下文，也无法精确复制Codex订阅额度算法。",
@@ -240,7 +240,7 @@ export const guideContent: Record<Locale, GuideContent> = {
       },
       {
         number: "08", title: "What can TokenLens tell you?", summary: "TokenLens explains usage present in local logs; it does not pretend inferred data is an official bill or full model request.",
-        bullets: ["A task row represents one user message and the resulting turn; call details show per-call usage confirmed by the log.", "TokenLens can calculate input, cache, output, reasoning, context pricing tiers, and Standard API-equivalent cost.", "Older logs without call snapshots can show only task totals.", "Logs alone cannot reconstruct every hidden context item or duplicate the Codex subscription-limit algorithm.", "Codex is now available through the separate Codex view in the ChatGPT desktop app, the CLI, and IDE extensions; TokenLens reads local Codex logs only, not Chat or Work history.", "Custom pricing stays on the device and is never uploaded."],
+        bullets: ["Steering a running turn keeps its original title. If the model changes, expand the task to see the model and usage recorded for each call.", "TokenLens can calculate input, cache, output, reasoning, context pricing tiers, and Standard API-equivalent cost.", "Older logs without call snapshots can show only task totals.", "Logs alone cannot reconstruct every hidden context item or duplicate the Codex subscription-limit algorithm.", "Codex is now available through the separate Codex view in the ChatGPT desktop app, the CLI, and IDE extensions; TokenLens reads local Codex logs only, not Chat or Work history.", "Custom pricing stays on the device and is never uploaded."],
         note: "Use TokenLens as an analysis and learning tool, not as an official OpenAI billing system."
       }
     ],

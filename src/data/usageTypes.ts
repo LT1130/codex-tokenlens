@@ -67,6 +67,15 @@ export type CodexRateLimits = {
   capturedAt?: string;
 };
 
+export function getReportedCredits(value: unknown): string | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const { balance, unlimited } = value as { balance?: unknown; unlimited?: unknown };
+  if (unlimited === true) return "unlimited";
+  if (typeof balance === "number" && Number.isFinite(balance)) return String(balance);
+  if (typeof balance === "string" && /^-?\d+(?:\.\d+)?$/.test(balance.trim())) return balance.trim();
+  return undefined;
+}
+
 export function getTaskTotal(task: TokenBucket): number {
   return task.input + task.output;
 }

@@ -1,10 +1,16 @@
 {
-  "version": "2026-11-23",
+  "version": "2026-12-13",
   "currency": "USD",
   "unit": 1000000,
   "serviceTier": "Standard",
   "source": "https://developers.openai.com/api/docs/pricing",
   "models": {
+    "gpt-6.3-astra": {
+      "aliases": ["gpt-6.3-astra"],
+      "contextThreshold": 272000,
+      "short": { "input": 8, "cachedInput": 0.4, "output": 40 },
+      "long": { "input": 16, "cachedInput": 0.8, "output": 60 }
+    },
     "gpt-6.2-astra": {
       "aliases": ["gpt-6.2-astra"],
       "contextThreshold": 272000,
@@ -50,8 +56,8 @@
     "gpt-5.6-sol": {
       "aliases": ["gpt-5.6-sol", "gpt-5.6"],
       "contextThreshold": 272000,
-      "short": { "input": 4, "cachedInput": 0.4, "output": 20 },
-      "long": { "input": 8, "cachedInput": 0.8, "output": 30 }
+      "short": { "input": 5, "cachedInput": 0.5, "output": 30 },
+      "long": { "input": 10, "cachedInput": 1, "output": 45 }
     },
     "gpt-5.6-terra": {
       "aliases": ["gpt-5.6-terra"],

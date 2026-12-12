@@ -11,6 +11,7 @@ function sampleReset(minutesFromNow: number) {
 export const sampleRateLimitGroups: CodexRateLimits[] = [
   {
     limitId: "codex",
+    credits: { has_credits: true, unlimited: false, balance: "125.50" },
     planType: "pro",
     capturedAt: sampleTimestamp(1),
     primary: { usedPercent: 2, windowMinutes: 10_080, resetsAt: sampleReset(7 * 24 * 60) }

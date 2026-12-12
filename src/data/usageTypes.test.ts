@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { getUsageSegmentConsistency, sumUsageSegments, type UsageTask } from "./usageTypes";
+import { getReportedCredits, getUsageSegmentConsistency, sumUsageSegments, type UsageTask } from "./usageTypes";
+
+it("shows only explicit credit balances or an explicit unlimited flag", () => {
+  expect(getReportedCredits({ balance: "12.50", unlimited: false })).toBe("12.50");
+  expect(getReportedCredits({ balance: 0, has_credits: false })).toBe("0");
+  expect(getReportedCredits({ unlimited: true, balance: "0" })).toBe("unlimited");
+  expect(getReportedCredits({ has_credits: true })).toBeUndefined();
+  expect(getReportedCredits({ balance: "unknown" })).toBeUndefined();
+  expect(getReportedCredits(null)).toBeUndefined();
+});
 
 const baseTask: UsageTask = {
   id: "task",

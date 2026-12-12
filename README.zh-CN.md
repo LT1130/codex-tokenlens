@@ -43,13 +43,13 @@ Codex TokenLens 读取电脑上的 Codex JSONL 会话日志，并将其整理为
 
 ## 主要能力
 
-- 今日、最近 7 天和自定义日期范围
+- 今日、最近 7 天、最近 30 天和自定义日期范围
 - Token 趋势、输入输出构成与项目排行
 - 搜索、项目筛选、任务排序、展开和分页
 - Input、output、cached input 与 reasoning output 明细
 - 逐次调用的模型、上下文档位、Token 和 Standard API 等价成本
-- 覆盖 GPT-6.2 Astra/Sol、GPT-6.1 Sol/Terra、GPT-6 Astra/Sol/Luna 与 GPT-5.6 Sol/Terra/Luna 的本地版本化价格目录，并支持用户自定义模型价格
-- 同时展示通用与模型专属额度池及其 primary/secondary 限额窗口
+- 覆盖 GPT-6.3 Astra、GPT-6.2 Astra/Sol、GPT-6.1 Sol/Terra、GPT-6 Astra/Sol/Luna 与 GPT-5.6 Sol/Terra/Luna 的本地版本化价格目录，并支持用户自定义模型价格
+- 展示通用和模型专属额度窗口，以及日志明确报告的剩余点数
 - 本地时间与 Excel UTF-8 兼容的 CSV 导出
 - JSONL 增量解析、文件监听与 15 秒自动刷新
 - 坏行、失败文件和进行中任务诊断
@@ -71,7 +71,9 @@ Codex TokenLens 读取电脑上的 Codex JSONL 会话日志，并将其整理为
 
 总 Token 始终按 `input + output` 计算。Cached input 属于 input，reasoning output 属于 output，两者都不会重复计入总量。
 
-Codex 在线程内报告累计用量。TokenLens 同时读取 `token_count` 事件和 `token_usage_record` 记录，使用当前计数周期内的累计高水位减去任务开始前基线计算单任务用量，并忽略两种格式中的重复快照；长期线程续接时会识别累计计数重新开始，既避免漏掉工具循环中的模型调用，也避免跨任务重复累计。内部 `codex-auto-review` 安全审核不会进入用户任务统计，但其中有效的最新额度快照仍会保留。
+对于新版日志，TokenLens 优先使用 `token_usage_record` 的本轮累计值 `turn_token_usage`，按增量计算每次调用，并按记录中的实际模型估算成本。同轮的 `token_count` 仍提供上下文窗口和额度信息，用量只计一次。旧日志沿用线程累计值与任务开始前基线的差值，并处理计数重启和重复快照。
+
+任务进行中的补充消息保留原任务标题。日志明确关联到上一次中断且未提供新提示时，续跑回合沿用原标题，用量单独统计。内部 `codex-auto-review` 审核不计入用户任务，额度快照仍保留。
 
 Standard API 等价成本按以下方式估算：
 

@@ -42,6 +42,7 @@ import {
   type PricingCatalog
 } from "../data/apiPricing";
 import {
+  getReportedCredits,
   getTaskTotal,
   type CodexRateLimits,
   type CodexRateLimitWindow,
@@ -856,6 +857,7 @@ function DataStatePanel({ description, detail, icon: Icon, onPrimary, onSecondar
 }
 
 function QuotaGroup({ group, locale, messages, tone }: QuotaGroupProps) {
+  const credits = getReportedCredits(group?.credits);
   const windows = group
     ? [group.primary, group.secondary].filter((window): window is CodexRateLimitWindow => Boolean(window))
     : [];
@@ -896,6 +898,12 @@ function QuotaGroup({ group, locale, messages, tone }: QuotaGroupProps) {
           ))}
         </div>
       ) : <p className="quota-group__empty">{messages.unavailable}</p>}
+      {credits !== undefined && (
+        <div className="quota-card__meta">
+          <span>{messages.creditBalance}</span>
+          <strong>{credits === "unlimited" ? messages.unlimitedCredits : credits}</strong>
+        </div>
+      )}
       {(group?.spendControlReached || group?.rateLimitReachedType) && (
         <div className="quota-group__status" role="status">
           {group.spendControlReached && <span>{messages.spendControlReached}</span>}

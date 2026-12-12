@@ -7,7 +7,7 @@ use std::{
     env,
     ffi::OsString,
     fs::{self, File},
-    io::{BufRead, BufReader, Seek, SeekFrom},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -127,10 +127,41 @@ struct ParsedSession {
     turn_active: bool,
     turn_index: u64,
     processed_lines: usize,
+    parsed_offset: u64,
     latest_turn_usage: Option<TokenUsage>,
     turn_start_usage: Option<TokenUsage>,
+    records: TurnRecords,
+    interrupted: Option<(Option<String>, String)>,
     current_usage_segments: Vec<UsageSegment>,
     saw_lifecycle: bool,
+}
+
+// Modern rollouts have a separate counter for each turn. Goal continuations can
+// span several such turns while remaining one task in the dashboard.
+#[derive(Debug, Clone, Default)]
+struct TurnRecords {
+    id: Option<String>,
+    resumed_prompt: Option<(String, DateTime<Utc>)>,
+    usage: Option<TokenUsage>,
+    carried_usage: Option<TokenUsage>,
+    carried_segments: usize,
+    context_window: Option<u64>,
+}
+
+impl TurnRecords {
+    fn mismatched_id(&self, payload: &Value) -> bool {
+        self.id
+            .as_deref()
+            .zip(payload.get("turn_id").and_then(Value::as_str))
+            .is_some_and(|(active, incoming)| active != incoming)
+    }
+
+    fn task_usage(&self, thread: &TokenUsage, baseline: Option<&TokenUsage>) -> TokenUsage {
+        match &self.usage {
+            Some(usage) => add_usage(self.carried_usage.as_ref(), usage),
+            None => subtract_usage(thread, baseline),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -233,7 +264,7 @@ fn scan_codex_snapshot_from_disk() -> Result<CodexUsageSnapshot, String> {
         {
             continue;
         }
-        if !file.exists() {
+        if !file.is_file() || file.is_symlink() {
             cache.remove(&file);
             failed_paths.remove(&file);
             continue;
@@ -249,9 +280,9 @@ fn scan_codex_snapshot_from_disk() -> Result<CodexUsageSnapshot, String> {
         {
             continue;
         }
-        let previous = cache.get(&file).cloned();
+        let previous = cache.get(&file);
         let parsed_result =
-            if let Some(previous) = previous.as_ref().filter(|entry| file_len > entry.file_len) {
+            if let Some(previous) = previous.filter(|entry| file_len > entry.file_len) {
                 parse_session_file_incremental(&file, previous)
             } else {
                 parse_session_file(&file)
@@ -333,7 +364,11 @@ fn start_session_watcher() -> Result<(), String> {
     if !codex_root.exists() {
         return Ok(());
     }
-    let mut watcher = notify::recommended_watcher(|event: notify::Result<notify::Event>| {
+    let watched_roots = [
+        codex_root.join("sessions"),
+        codex_root.join("archived_sessions"),
+    ];
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let Ok(event) = event else { return };
         let Ok(mut dirty) = DIRTY_SESSION_PATHS
             .get_or_init(|| Mutex::new(HashSet::new()))
@@ -341,7 +376,10 @@ fn start_session_watcher() -> Result<(), String> {
         else {
             return;
         };
-        dirty.extend(event.paths);
+        dirty.extend(event.paths.into_iter().filter(|path| {
+            path.extension().is_some_and(|ext| ext == "jsonl")
+                && watched_roots.iter().any(|root| path.starts_with(root))
+        }));
     })
     .map_err(|error| format!("Unable to create Codex session watcher: {error}"))?;
     watcher
@@ -529,11 +567,15 @@ fn collect_jsonl_files(dir: &Path, files: &mut Vec<PathBuf>) {
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
             collect_jsonl_files(&path, files);
-        } else if path
-            .extension()
-            .is_some_and(|extension| extension == "jsonl")
+        } else if kind.is_file()
+            && path
+                .extension()
+                .is_some_and(|extension| extension == "jsonl")
         {
             files.push(path);
         }
@@ -548,7 +590,7 @@ fn parse_session_file_incremental(
     path: &Path,
     previous: &CachedSession,
 ) -> Result<ParsedSession, String> {
-    parse_session_file_from(path, Some(&previous.parsed), previous.file_len)
+    parse_session_file_from(path, Some(&previous.parsed), previous.parsed.parsed_offset)
 }
 
 fn parse_session_file_from(
@@ -562,7 +604,10 @@ fn parse_session_file_from(
         file.seek(SeekFrom::Start(offset))
             .map_err(|error| format!("Unable to seek {}: {error}", path.display()))?;
     }
-    let reader = BufReader::new(file);
+    // Snapshot the length so concurrent appends are consumed exactly once.
+    let size = file.metadata().map_err(|error| error.to_string())?.len();
+    let mut reader = BufReader::new(file.take(size.saturating_sub(offset)));
+    let mut parsed_offset = offset;
 
     let mut cwd = previous.and_then(|value| value.cwd.clone());
     let mut model = previous.and_then(|value| value.model.clone());
@@ -571,7 +616,14 @@ fn parse_session_file_from(
         value
             .tasks
             .iter()
-            .filter(|task| task.status != "inProgress")
+            .filter(|task| {
+                task.status != "inProgress"
+                    && (value.saw_lifecycle
+                        || value
+                            .pending_turn
+                            .as_ref()
+                            .is_none_or(|turn| task.id != turn.id))
+            })
             .cloned()
             .collect()
     });
@@ -583,6 +635,10 @@ fn parse_session_file_from(
     let mut turn_active = previous.is_some_and(|value| value.turn_active);
     let mut latest_turn_usage = previous.and_then(|value| value.latest_turn_usage.clone());
     let mut turn_start_usage = previous.and_then(|value| value.turn_start_usage.clone());
+    let mut records = previous
+        .map(|value| value.records.clone())
+        .unwrap_or_default();
+    let mut interrupted = previous.and_then(|value| value.interrupted.clone());
     let mut current_usage_segments = previous
         .map(|value| value.current_usage_segments.clone())
         .unwrap_or_default();
@@ -593,17 +649,28 @@ fn parse_session_file_from(
     let processed_lines = previous.map_or(0, |value| value.processed_lines);
     let mut new_lines = 0;
 
-    for (line_index, line_result) in reader.lines().enumerate() {
-        new_lines += 1;
-        let absolute_line = processed_lines + line_index + 1;
-        let Ok(line) = line_result else {
-            skipped_lines += 1;
-            if skipped_line_numbers.len() < 8 {
-                skipped_line_numbers.push(absolute_line);
-            }
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let bytes = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|error| error.to_string())?;
+        if bytes == 0 {
+            break;
+        }
+        let decoded = serde_json::from_slice::<Value>(&line);
+        // A refresh may catch a write in the middle of JSON or a UTF-8 character.
+        // Retry that tail on the next append. Complete JSON without LF is valid.
+        if decoded.is_err() && !line.ends_with(b"\n") {
+            break;
+        }
+        parsed_offset += bytes as u64;
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
-        };
-        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+        }
+        new_lines += 1;
+        let absolute_line = processed_lines + new_lines;
+        let Ok(value) = decoded else {
             skipped_lines += 1;
             if skipped_line_numbers.len() < 8 {
                 skipped_line_numbers.push(absolute_line);
@@ -624,13 +691,43 @@ fn parse_session_file_from(
         let payload = value.get("payload").unwrap_or(&Value::Null);
         match payload.get("type").and_then(Value::as_str) {
             Some("task_started") => {
+                pending_turn = None;
                 saw_lifecycle = true;
                 turn_active = true;
+                let resumed_prompt = interrupted.take().and_then(|(id, title)| {
+                    let attribution = &payload["turn_attribution"];
+                    let parent = attribution["parent_turn_id"].as_str();
+                    let resumes = match parent {
+                        Some(parent) => id.as_deref() == Some(parent),
+                        None => attribution["turn_trigger"] == "resume_interrupted_task",
+                    };
+                    line_timestamp
+                        .filter(|_| resumes)
+                        .map(|start| (title, start))
+                });
+                records = TurnRecords {
+                    resumed_prompt,
+                    id: payload
+                        .get("turn_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    context_window: payload.get("model_context_window").and_then(Value::as_u64),
+                    ..Default::default()
+                };
                 turn_start_usage = latest_turn_usage.clone();
                 current_usage_segments.clear();
             }
             Some(status @ ("task_complete" | "turn_aborted")) => {
+                if records.mismatched_id(payload) {
+                    continue;
+                }
                 saw_lifecycle = true;
+                if status == "turn_aborted" {
+                    interrupted = pending_turn
+                        .as_ref()
+                        .filter(|turn| !is_internal_codex_task_model(&turn.model))
+                        .map(|turn| (records.id.clone(), turn.title.clone()));
+                }
                 if let (Some(turn), Some(usage), Some(timestamp)) = (
                     pending_turn.take(),
                     latest_turn_usage.clone(),
@@ -640,7 +737,7 @@ fn parse_session_file_from(
                         path,
                         turn,
                         timestamp,
-                        subtract_usage(&usage, turn_start_usage.as_ref()),
+                        records.task_usage(&usage, turn_start_usage.as_ref()),
                         std::mem::take(&mut current_usage_segments),
                         if status == "turn_aborted" {
                             "aborted"
@@ -650,6 +747,7 @@ fn parse_session_file_from(
                     ));
                 }
                 turn_active = false;
+                records = TurnRecords::default();
                 continue;
             }
             _ => {}
@@ -670,8 +768,35 @@ fn parse_session_file_from(
         if let Some(next_cwd) = payload.get("cwd").and_then(Value::as_str) {
             cwd = Some(next_cwd.to_owned());
         }
-        if let Some(next_model) = payload.get("model").and_then(Value::as_str) {
-            model = Some(next_model.to_owned());
+        let entry_type = value.get("type").and_then(Value::as_str);
+        let is_usage_record = entry_type == Some("token_usage_record");
+        let response_model = payload
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|model| !model.is_empty());
+        // Response attribution belongs to one call. It must not change the
+        // fallback model of later calls, especially after compaction.
+        if matches!(
+            entry_type,
+            None | Some(
+                "turn_context" | "session_meta" | "thread_settings_applied" | "response_item"
+            )
+        ) {
+            if let Some(next_model) = response_model {
+                model = Some(next_model.to_owned());
+                if let Some(turn) = pending_turn
+                    .as_mut()
+                    .filter(|_| current_usage_segments.is_empty())
+                {
+                    turn.model = next_model.to_owned();
+                }
+            }
+        }
+        if is_usage_record
+            && (response_model.is_some_and(is_internal_codex_task_model)
+                || records.mismatched_id(payload))
+        {
+            continue;
         }
         if is_goal_continuation_prompt(payload) {
             if turn_active && pending_turn.is_none() {
@@ -681,6 +806,8 @@ fn parse_session_file_from(
                             .as_ref()
                             .map(|usage| subtract_usage(usage, Some(&task_usage(&previous_task))));
                         current_usage_segments = previous_task.usage_segments.clone();
+                        records.carried_usage = Some(task_usage(&previous_task));
+                        records.carried_segments = current_usage_segments.len();
                         pending_turn = Some(turn);
                     } else {
                         tasks.push(previous_task);
@@ -689,7 +816,21 @@ fn parse_session_file_from(
             }
             continue;
         }
-        if let (Some(text), Some(timestamp)) = (read_user_prompt(payload), line_timestamp) {
+        // A resumed turn may omit the user message. Wait until usage arrives
+        // so a new explicit prompt still takes precedence over the old title.
+        let usage_info = payload.get("info");
+        let prompt = read_user_prompt(payload).zip(line_timestamp).or_else(|| {
+            if pending_turn.is_none() && (is_usage_record || usage_info.is_some()) {
+                records.resumed_prompt.take()
+            } else {
+                None
+            }
+        });
+        if let Some((text, timestamp)) = prompt {
+            if turn_active && pending_turn.is_some() {
+                // Steering messages belong to the running task. Keep its original title and time.
+                continue;
+            }
             if !saw_lifecycle {
                 if let (Some(turn), Some(usage)) = (pending_turn.take(), latest_turn_usage.clone())
                 {
@@ -721,10 +862,8 @@ fn parse_session_file_from(
                 model: model.clone().unwrap_or_else(|| "unknown".to_string()),
             });
         }
-        let usage_info = payload.get("info");
-        let is_usage_record =
-            value.get("type").and_then(Value::as_str) == Some("token_usage_record");
         if usage_info.is_some() || is_usage_record {
+            let call_model = response_model.or(model.as_deref());
             let total_usage = if is_usage_record {
                 payload.get("thread_token_usage")
             } else {
@@ -741,6 +880,45 @@ fn parse_session_file_from(
                 .and_then(|info| info.get("model_context_window"))
                 .and_then(Value::as_u64);
 
+            if is_usage_record && turn_active && pending_turn.is_some() {
+                if let Some(counter) = payload.get("turn_token_usage").and_then(read_token_usage) {
+                    // A paired token_count can have a different thread baseline.
+                    // Never combine its high-water mark with this turn's counter.
+                    let first = records.usage.is_none();
+                    if first {
+                        current_usage_segments.truncate(records.carried_segments);
+                        if records.carried_usage.is_none() {
+                            if let (Some(turn), Some(name)) = (&mut pending_turn, call_model) {
+                                turn.model = name.to_owned();
+                            }
+                        }
+                    }
+                    let next = max_usage(records.usage.as_ref(), &counter);
+                    let delta = subtract_usage(&next, records.usage.as_ref());
+                    push_usage_segment(
+                        &mut current_usage_segments,
+                        &delta,
+                        line_timestamp.as_ref(),
+                        call_model,
+                        records.context_window,
+                    );
+                    records.usage = Some(next);
+                    latest_turn_usage = Some(match total_usage {
+                        Some(total) if first => total,
+                        Some(total) => max_usage(latest_turn_usage.as_ref(), &total),
+                        None => add_usage(latest_turn_usage.as_ref(), &delta),
+                    });
+                    continue;
+                }
+            }
+            if records.usage.is_some() {
+                if let (Some(last), Some(window)) =
+                    (current_usage_segments.last_mut(), context_window)
+                {
+                    last.context_window = Some(window);
+                }
+                continue;
+            }
             if let Some(total_usage) = total_usage {
                 // A long-lived Codex thread can restart its cumulative token counter after the
                 // thread is resumed or compacted. Only treat a smaller snapshot as a new counter
@@ -790,7 +968,7 @@ fn parse_session_file_from(
                         &mut current_usage_segments,
                         &segment,
                         line_timestamp.as_ref(),
-                        model.as_deref(),
+                        call_model,
                         context_window,
                     );
                     // Modern rollouts write a token_usage_record before the matching token_count.
@@ -813,7 +991,7 @@ fn parse_session_file_from(
                         &mut current_usage_segments,
                         &last_usage,
                         line_timestamp.as_ref(),
-                        model.as_deref(),
+                        call_model,
                         context_window,
                     );
                 }
@@ -827,7 +1005,7 @@ fn parse_session_file_from(
                 path,
                 turn,
                 last_activity,
-                subtract_usage(
+                records.task_usage(
                     &latest_turn_usage.clone().unwrap_or_default(),
                     turn_start_usage.as_ref(),
                 ),
@@ -869,8 +1047,11 @@ fn parse_session_file_from(
         turn_active,
         turn_index,
         processed_lines: processed_lines + new_lines,
+        parsed_offset,
         latest_turn_usage,
         turn_start_usage,
+        records,
+        interrupted,
         current_usage_segments,
         saw_lifecycle,
     })
@@ -1311,7 +1492,11 @@ fn is_user_facing_title_candidate(text: &str) -> bool {
     }
 
     let lower = trimmed.to_lowercase();
-    !lower.starts_with("<environment_context>")
+    !lower.starts_with("# agents.md")
+        && !lower.starts_with("<external_codex_apps_open_page")
+        && !lower.starts_with("<recommended_plugins")
+        && !lower.starts_with("<send_user_message_question_reply")
+        && !lower.starts_with("<environment_context>")
         && !lower.starts_with("<turn_aborted>")
         && !lower.starts_with("<codex")
         && !lower.starts_with("<system")
@@ -1709,6 +1894,120 @@ not valid json
         assert_eq!((parsed.tasks[1].input, parsed.tasks[1].output), (150, 20));
         assert_eq!(parsed.tasks[1].cache, 40);
         assert_eq!(parsed.tasks[1].usage_segments.len(), 1);
+    }
+
+    #[test]
+    fn turn_records_are_isolated_from_thread_drift_and_model_switches() {
+        let path = temporary_jsonl(
+            r##"{"timestamp":"2026-12-12T08:00:00Z","payload":{"type":"task_started","turn_id":"a","model_context_window":500000}}
+{"timestamp":"2026-12-12T08:00:01Z","type":"turn_context","payload":{"model":"gpt-6.2-sol"}}
+{"timestamp":"2026-12-12T08:00:01Z","payload":{"role":"user","content":[{"text":"# AGENTS.md instructions for demo"}]}}
+{"timestamp":"2026-12-12T08:00:02Z","payload":{"role":"user","content":[{"text":"Check the dashboard"}]}}
+{"timestamp":"2026-12-12T08:00:03Z","type":"token_usage_record","payload":{"turn_id":"a","model":"gpt-6.3-astra","turn_token_usage":{"input_tokens":100,"cached_input_tokens":50,"output_tokens":10},"thread_token_usage":{"input_tokens":1100,"output_tokens":110}}}
+{"timestamp":"2026-12-12T08:00:04Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":2200,"output_tokens":220},"model_context_window":450000},"rate_limits":{"limit_id":"codex","primary":{"used_percent":1,"window_minutes":300,"resets_at":2000000000}}}}
+{"timestamp":"2026-12-12T08:00:05Z","payload":{"role":"user","content":[{"text":"Also check totals"}]}}
+{"timestamp":"2026-12-12T08:00:06Z","type":"token_usage_record","payload":{"turn_id":"a","model":"codex-auto-review","turn_token_usage":{"input_tokens":800,"output_tokens":70}}}
+{"timestamp":"2026-12-12T08:00:07Z","type":"token_usage_record","payload":{"turn_id":"old","model":"unknown","turn_token_usage":{"input_tokens":900,"output_tokens":90}}}
+{"timestamp":"2026-12-12T08:00:08Z","payload":{"type":"task_complete","turn_id":"old"}}
+{"timestamp":"2026-12-12T08:00:09Z","type":"token_usage_record","payload":{"turn_id":"a","turn_token_usage":{"input_tokens":150,"cached_input_tokens":80,"output_tokens":30,"reasoning_output_tokens":4}}}
+{"timestamp":"2026-12-12T08:00:10Z","type":"token_usage_record","payload":{"turn_id":"a","turn_token_usage":{"input_tokens":150,"cached_input_tokens":80,"output_tokens":30,"reasoning_output_tokens":4}}}
+{"timestamp":"2026-12-12T08:00:11Z","type":"token_usage_record","payload":{"turn_id":"a","turn_token_usage":{"input_tokens":100,"output_tokens":10}}}
+{"timestamp":"2026-12-12T08:00:12Z","payload":{"type":"task_complete","turn_id":"a"}}
+"##,
+        );
+        let parsed = parse_session_file(&path).unwrap();
+        fs::remove_file(path).ok();
+        assert_eq!(parsed.tasks.len(), 1);
+        assert!(parsed.rate_limit_groups.contains_key("codex"));
+        let task = &parsed.tasks[0];
+        assert_eq!(task.title, "Check the dashboard");
+        assert_eq!(task.model, "gpt-6.3-astra");
+        assert_eq!(
+            (task.input, task.output, task.cache, task.reasoning),
+            (150, 30, 80, 4)
+        );
+        assert_eq!(task.usage_segments.len(), 2);
+        let calls = &task.usage_segments;
+        assert_eq!(calls[0].model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(calls[0].context_window, Some(450000));
+        assert_eq!(calls[1].model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(calls[1].context_window, Some(500000));
+        assert_eq!(
+            (calls[1].input, calls[1].output, calls[1].cache),
+            (50, 20, 30)
+        );
+    }
+
+    #[test]
+    fn incremental_turn_records_retry_partial_lines_and_keep_goal_history() {
+        let path = temporary_jsonl(
+            r#"{"timestamp":"2026-12-12T08:00:00Z","payload":{"type":"task_started"}}
+{"timestamp":"2026-12-12T08:00:01Z","payload":{"role":"user","content":[{"text":"Run goal"}]}}
+{"timestamp":"2026-12-12T08:00:02Z","type":"token_usage_record","payload":{"model":"gpt-6.3-astra","turn_token_usage":{"input_tokens":100,"output_tokens":10}}}
+{"timestamp":"2026-12-12T08:00:03Z","type":"token_usage_record","payload":{"turn_token_usage":{"input_tokens":15"#,
+        );
+        let cached = CachedSession {
+            file_len: path.metadata().unwrap().len(),
+            modified_at: None,
+            parsed: parse_session_file(&path).unwrap(),
+        };
+        assert_eq!(cached.parsed.skipped_lines, 0);
+        assert_eq!(cached.parsed.tasks[0].input, 100);
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(br#"0,"output_tokens":15}}}
+{"timestamp":"2026-12-12T08:00:04Z","payload":{"type":"task_complete"}}
+{"timestamp":"2026-12-12T08:00:05Z","payload":{"type":"task_started"}}
+{"timestamp":"2026-12-12T08:00:06Z","payload":{"role":"user","content":[{"text":"<codex_internal_context source=\"goal\">Continue</codex_internal_context>"}]}}
+{"timestamp":"2026-12-12T08:00:07Z","type":"token_usage_record","payload":{"turn_token_usage":{"input_tokens":40,"output_tokens":4}}}
+{"timestamp":"2026-12-12T08:00:08Z","payload":{"type":"task_complete"}}"#).unwrap();
+        drop(file);
+        let parsed = parse_session_file_incremental(&path, &cached).unwrap();
+        let full = parse_session_file(&path).unwrap();
+        fs::remove_file(path).ok();
+        assert_eq!(parsed.skipped_lines, 0);
+        assert_eq!(parsed.processed_lines, 9);
+        assert_eq!(parsed.tasks.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&parsed.tasks).unwrap(),
+            serde_json::to_value(full.tasks).unwrap()
+        );
+        let task = &parsed.tasks[0];
+        assert_eq!((task.input, task.output), (190, 19));
+        assert_eq!(task.usage_segments.len(), 3);
+        assert_eq!(task.status, "completed");
+    }
+
+    #[test]
+    fn interruptions_only_supply_titles_to_linked_resumes() {
+        for (attribution, expected) in [
+            (r#"{"parent_turn_id":"a","turn_trigger":"composer"}"#, true),
+            (r#"{"turn_trigger":"resume_interrupted_task"}"#, true),
+            (r#"{"parent_turn_id":"other"}"#, false),
+            (r#"{"turn_trigger":"composer"}"#, false),
+        ] {
+            let path = temporary_jsonl(
+                &r#"{"timestamp":"2026-12-12T08:00:00Z","payload":{"type":"task_started","turn_id":"a"}}
+{"timestamp":"2026-12-12T08:00:01Z","payload":{"role":"user","content":[{"text":"<recommended_plugins>context</recommended_plugins>"}]}}
+{"timestamp":"2026-12-12T08:00:02Z","payload":{"role":"user","content":[{"text":"Resume test"}]}}
+{"timestamp":"2026-12-12T08:00:03Z","type":"turn_context","payload":{"model":"gpt-6.2-sol"}}
+{"timestamp":"2026-12-12T08:00:04Z","type":"token_usage_record","payload":{"turn_token_usage":{"input_tokens":80,"output_tokens":10}}}
+{"timestamp":"2026-12-12T08:00:05Z","payload":{"type":"turn_aborted","turn_id":"a"}}
+{"timestamp":"2026-12-12T08:01:00Z","payload":{"type":"task_started","turn_id":"b","turn_attribution":ATTRIBUTION}}
+{"timestamp":"2026-12-12T08:01:01Z","type":"token_usage_record","payload":{"turn_token_usage":{"input_tokens":20,"output_tokens":5}}}
+{"timestamp":"2026-12-12T08:01:02Z","payload":{"type":"task_complete","turn_id":"b"}}
+"#.replace("ATTRIBUTION", attribution),
+            );
+            let tasks = parse_session_file(&path).unwrap().tasks;
+            fs::remove_file(path).ok();
+            assert_eq!(tasks.len(), if expected { 2 } else { 1 });
+            assert_eq!(tasks[0].status, "aborted");
+            assert_eq!(tasks[0].model, "gpt-6.2-sol");
+            if expected {
+                assert_eq!(tasks[1].title, "Resume test");
+                assert_eq!(tasks[1].started_at, "2026-12-12T08:01:00+00:00");
+                assert_eq!((tasks[1].input, tasks[1].output), (20, 5));
+            }
+        }
     }
 
     #[test]

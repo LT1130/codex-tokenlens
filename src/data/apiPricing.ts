@@ -160,7 +160,14 @@ export function estimateApiCost(tasks: UsageTask[], catalog: PricingCatalog = AP
     const cost = estimateTaskApiCost(task, catalog);
     if (!cost) {
       result.unpricedTaskCount += 1;
-      unpricedModels.add(task.model);
+      if (getUsageSegmentConsistency(task) === "complete") {
+        for (const segment of task.usageSegments!) {
+          const model = segment.model ?? task.model;
+          if (!findModelPrice(model, catalog)) unpricedModels.add(model);
+        }
+      } else {
+        unpricedModels.add(task.model);
+      }
       return;
     }
     result.total += cost.total;
@@ -217,6 +224,15 @@ export function mergePricingCatalog(
 ): PricingCatalog {
   const baseCatalog = clonePricingCatalog(base);
   const savedCatalog = clonePricingCatalog(saved);
+  // Earlier releases saved the entire table even when only one model was edited.
+  // Refresh an untouched legacy row, preserving any custom rates or aliases.
+  const sol = savedCatalog.models["gpt-5.6-sol"];
+  if (saved.version < "2026-12-13" && baseCatalog.models["gpt-5.6-sol"] &&
+      sol?.aliases.join(",") === "gpt-5.6-sol,gpt-5.6" && sol.contextThreshold === 272_000 &&
+      sol.short.input === 4 && sol.short.cachedInput === 0.4 && sol.short.output === 20 &&
+      sol.long?.input === 8 && sol.long.cachedInput === 0.8 && sol.long.output === 30) {
+    delete savedCatalog.models["gpt-5.6-sol"];
+  }
   return {
     ...baseCatalog,
     models: {
